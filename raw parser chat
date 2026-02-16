@@ -1,0 +1,266 @@
+import requests
+from collections import defaultdict
+
+
+class DraftLeagueParser:
+
+    BASE_URL = "https://replay.pokemonshowdown.com"
+
+    SUICIDE_MOVES = {
+        "Explosion",
+        "Self-Destruct",
+        "Final Gambit",
+        "Memento",
+        "Healing Wish",
+        "Lunar Dance"
+    }
+
+    CONTACT_ABILITIES = {"Rough Skin", "Iron Barbs"}
+    CONTACT_ITEMS = {"Rocky Helmet"}
+
+    def __init__(self):
+        self.reset()
+
+    # --------------------------------------------------
+
+    def reset(self):
+        self.players = {}
+        self.pokemon_owner = {}
+        self.active_pokemon = {"p1": None, "p2": None}
+
+        self.last_damage_source = {}
+        self.status_setter = {}
+        self.hazard_setter = {"stealthrock": None, "spikes": None}
+        self.weather_setter = None
+
+        self.destiny_bond_users = set()
+        self.perish_song_user = None
+        self.future_sight_source = {}
+
+        self.kills = defaultdict(lambda: defaultdict(int))
+        self.deaths = defaultdict(lambda: defaultdict(int))
+
+    # --------------------------------------------------
+
+    def fetch_log(self, replay_id: str):
+        url = f"{self.BASE_URL}/{replay_id}.log"
+        r = requests.get(url)
+        r.raise_for_status()
+        return r.text
+
+    # --------------------------------------------------
+
+    def parse(self, log_text: str):
+        self.reset()
+
+        for line in log_text.splitlines():
+            if not line.startswith("|"):
+                continue
+
+            parts = line.strip().split("|")
+
+            tag = parts[1]
+
+            if tag == "player":
+                self._player(parts)
+            elif tag == "poke":
+                self._poke(parts)
+            elif tag == "switch":
+                self._switch(parts)
+            elif tag == "move":
+                self._move(parts)
+            elif tag in ("damage", "-damage"):
+                self._damage(parts)
+            elif tag == "-status":
+                self._status(parts)
+            elif tag == "-sidestart":
+                self._hazard(parts)
+            elif tag == "faint":
+                self._faint(parts)
+
+        return self.kills, self.deaths
+
+    # --------------------------------------------------
+    # HANDLERS
+    # --------------------------------------------------
+
+    def _player(self, parts):
+        # |player|p1|Name|
+        self.players[parts[2]] = parts[3]
+
+    def _poke(self, parts):
+        # |poke|p1|Rotom-Wash|
+        slot = parts[2]
+        species = parts[3]
+        self.pokemon_owner[f"{slot}:{species}"] = slot
+
+    def _switch(self, parts):
+        # |switch|p1a:Rotom|Rotom-Wash|100/100
+        pokemon_id = parts[2]
+        side = pokemon_id[:2]
+        self.active_pokemon[side] = pokemon_id
+
+    # --------------------------------------------------
+
+    def _move(self, parts):
+        attacker = parts[2]
+        move = parts[3]
+
+        # Suicide moves
+        if move in self.SUICIDE_MOVES:
+            self.last_damage_source[attacker] = None
+            return
+
+        # Destiny Bond
+        if move == "Destiny Bond":
+            self.destiny_bond_users.add(attacker)
+            return
+
+        # Perish Song
+        if move == "Perish Song":
+            self.perish_song_user = attacker
+            return
+
+        # Future Sight
+        if move == "Future Sight" and len(parts) > 4:
+            target = parts[4]
+            self.future_sight_source[target] = attacker
+            return
+
+        # Normal move damage tracking
+        if len(parts) > 4:
+            target = parts[4]
+            self.last_damage_source[target] = attacker
+
+    # --------------------------------------------------
+
+    def _damage(self, parts):
+        target = parts[2]
+        line = "|".join(parts)
+
+        # Life Orb → suicide
+        if "item: Life Orb" in line:
+            self.last_damage_source[target] = None
+
+        # Recoil → suicide
+        if "[from] recoil" in line:
+            self.last_damage_source[target] = None
+
+        # Future Sight delayed damage
+        if "move: Future Sight" in line:
+            if target in self.future_sight_source:
+                self.last_damage_source[target] = self.future_sight_source[target]
+
+        # Status damage
+        if "psn" in line or "brn" in line:
+            if target in self.status_setter:
+                self.last_damage_source[target] = self.status_setter[target]
+
+        # Hazards
+        if "Stealth Rock" in line:
+            setter = self.hazard_setter["stealthrock"]
+            if setter:
+                self.last_damage_source[target] = setter
+
+        if "Spikes" in line:
+            setter = self.hazard_setter["spikes"]
+            if setter:
+                self.last_damage_source[target] = setter
+
+        # Rocky Helmet
+        if "Rocky Helmet" in line and "[of]" in parts:
+            idx = parts.index("[of]")
+            source = parts[idx + 1]
+            self.last_damage_source[target] = source
+
+        # Rough Skin / Iron Barbs
+        for ability in self.CONTACT_ABILITIES:
+            if ability in line and "[of]" in parts:
+                idx = parts.index("[of]")
+                source = parts[idx + 1]
+                self.last_damage_source[target] = source
+
+    # --------------------------------------------------
+
+    def _status(self, parts):
+        # |-status|p2a:Heatran|brn|[from] move: Will-O-Wisp|[of] p1a:Rotom
+        target = parts[2]
+        if "[of]" in parts:
+            idx = parts.index("[of]")
+            source = parts[idx + 1]
+            self.status_setter[target] = source
+
+    # --------------------------------------------------
+
+    def _hazard(self, parts):
+        # |-sidestart|p2|move: Stealth Rock
+        side = parts[2]
+
+        if "Stealth Rock" in parts:
+            self.hazard_setter["stealthrock"] = self.active_pokemon[side]
+
+        if "Spikes" in parts:
+            self.hazard_setter["spikes"] = self.active_pokemon[side]
+
+    # --------------------------------------------------
+
+    def _faint(self, parts):
+        target = parts[2]
+        owner = target[:2]
+        owner_name = self.players.get(owner)
+
+        self.deaths[owner_name][target] += 1
+
+        # Destiny Bond resolution
+        for db_user in list(self.destiny_bond_users):
+            if db_user != target:
+                killer_name = self.players[db_user[:2]]
+                self.kills[killer_name][db_user] += 1
+                self.destiny_bond_users.remove(db_user)
+                return
+
+        # Perish Song
+        if self.perish_song_user:
+            killer = self.perish_song_user
+            killer_name = self.players[killer[:2]]
+            self.kills[killer_name][killer] += 1
+            return
+
+        killer = self.last_damage_source.get(target)
+
+        if killer is None:
+            return
+
+        if killer == target:
+            return
+
+        killer_name = self.players[killer[:2]]
+        self.kills[killer_name][killer] += 1
+
+        if target in self.last_damage_source:
+            del self.last_damage_source[target]
+
+
+# --------------------------------------------------
+# Example usage
+# --------------------------------------------------
+
+if __name__ == "__main__":
+    parser = DraftLeagueParser()
+
+    replay_id = "gen9natdexdraft-1234567890"
+    log = parser.fetch_log(replay_id)
+
+    kills, deaths = parser.parse(log)
+
+    print("\n=== KILLS ===")
+    for player, mons in kills.items():
+        print(player)
+        for mon, count in mons.items():
+            print(f"  {mon} → {count}")
+
+    print("\n=== DEATHS ===")
+    for player, mons in deaths.items():
+        print(player)
+        for mon, count in mons.items():
+            print(f"  {mon} → {count}")
